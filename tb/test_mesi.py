@@ -95,3 +95,52 @@ async def directed_upgrade_race(dut):
         await env.drain()
     await finish(env)
     assert COV["race.upgrade_became_rdx"] > 0
+
+
+# --------------------------------------------------------------------- random
+async def random_traffic(dut, addr_fn, store_pct, gap_pct, tag):
+    env = await new_env(dut)
+    rng = random.Random(f"{SEED}-{tag}")
+    env.gap = lambda core: rng.randrange(100) < gap_pct
+    for c in range(env.n):
+        for _ in range(OPS):
+            a = addr_fn(rng, c)
+            if rng.randrange(100) < store_pct:
+                strb = 0xF if rng.random() < 0.6 else rng.randrange(1, 16)
+                env.push(c, store(a, rng.getrandbits(32), strb))
+            else:
+                env.push(c, load(a))
+    await finish(env)
+
+
+@cocotb.test()
+async def random_high_contention(dut):
+    # 2 lines shared by everybody
+    await random_traffic(dut, lambda r, c: A + 4 * r.randrange(8), 50, 0, "contention")
+
+
+@cocotb.test()
+async def random_false_sharing(dut):
+    # each core owns one word, all words sit in the same lines
+    await random_traffic(dut, lambda r, c: A + 16 * r.randrange(4) + 4 * (c % 4), 60, 10, "false")
+
+
+@cocotb.test()
+async def random_evictions(dut):
+    # 4 tags fighting for 2 sets
+    await random_traffic(
+        dut, lambda r, c: 0x80 * r.randrange(4) + 16 * r.randrange(2) + 4 * r.randrange(4),
+        50, 10, "evict")
+
+
+@cocotb.test()
+async def random_wide(dut):
+    await random_traffic(dut, lambda r, c: 4 * r.randrange(512), 40, 30, "wide")
+
+
+@cocotb.test()
+async def zz_report(dut):
+    """Write merged coverage and statistics for run.py."""
+    await new_env(dut)
+    with open(os.environ["REPORT"], "w") as f:
+        json.dump({"coverage": {b: COV[b] for b in COVER_BINS}, "stats": STATS}, f)
