@@ -1,0 +1,117 @@
+"""Verification environment: driver, scoreboard and coverage."""
+from collections import Counter, deque
+from dataclasses import dataclass
+
+from cocotb.clock import Clock
+from cocotb.triggers import FallingEdge, Timer
+
+SETS = 8
+TAG_W = 25
+STATES = "ISEM"
+WORD = 0xFFFFFFFF
+
+
+@dataclass
+class Op:
+    we: bool
+    addr: int
+    wdata: int = 0
+    wstrb: int = 0xF
+
+
+def load(addr):
+    return Op(False, addr)
+
+
+def store(addr, data, strb=0xF):
+    return Op(True, addr, data, strb)
+
+
+class Env:
+    """Drives all cores and collects every answer."""
+
+    def __init__(self, dut, coverage=None):
+        self.dut = dut
+        self.n = len(dut.req_valid)
+        self.queues = [deque() for _ in range(self.n)]
+        self.offered = [None] * self.n       # driven, not yet accepted
+        self.inflight = [None] * self.n      # accepted, not yet answered
+        self.started = [0] * self.n
+        self.results = [[] for _ in range(self.n)]
+        self.golden = {}
+        self.cov = coverage if coverage is not None else Counter()
+        self.prev_lines = None
+        self.prev_cmd = [None] * self.n
+        self.cycle = self.checked = self.max_latency = 0
+        self.gap = lambda core: False        # return True to insert an idle cycle
+
+    async def start(self):
+        d = self.dut
+        self.clock = Clock(d.clk, 10, unit="ns")
+        self.clock.start()
+        d.rst_n.value = 0
+        for s in (d.req_valid, d.req_we, d.req_addr, d.req_wdata, d.req_wstrb):
+            s.value = 0
+        for _ in range(3):
+            await FallingEdge(d.clk)
+        d.rst_n.value = 1
+
+    # ---------------------------------------------------------- driver
+    def push(self, core, *ops):
+        self.queues[core].extend(ops)
+
+    async def do(self, core, op):
+        """Run one access and return its data."""
+        self.push(core, op)
+        await self.drain()
+        return self.results[core][-1]
+
+    async def drain(self):
+        while any(self.queues) or any(self.offered) or any(self.inflight):
+            await self.step()
+
+    def _drive(self):
+        valid = we = addr = wdata = wstrb = 0
+        for c in range(self.n):
+            if self.offered[c] is None and self.queues[c] and not self.gap(c):
+                self.offered[c] = self.queues[c].popleft()
+            op = self.offered[c]
+            if op:
+                valid |= 1 << c
+                we |= op.we << c
+                addr |= op.addr << (32 * c)
+                wdata |= op.wdata << (32 * c)
+                wstrb |= op.wstrb << (4 * c)
+        d = self.dut
+        d.req_valid.value, d.req_we.value = valid, we
+        d.req_addr.value, d.req_wdata.value, d.req_wstrb.value = addr, wdata, wstrb
+
+    async def step(self):
+        """Run one clock cycle."""
+        await FallingEdge(self.dut.clk)
+        self._drive()
+        await Timer(4, unit="ns")
+        self._check_commits()
+        ready = self.dut.req_ready.value.to_unsigned()
+        for c in range(self.n):
+            if self.offered[c] and ready >> c & 1:
+                assert self.inflight[c] is None, f"core {c}: two accesses in flight"
+                self.inflight[c], self.offered[c] = self.offered[c], None
+                self.started[c] = self.cycle
+            elif self.inflight[c]:
+                assert self.cycle - self.started[c] < 500, f"core {c}: deadlock or starvation"
+        self.cycle += 1
+
+    # ---------------------------------------------------------- answers
+    def _check_commits(self):
+        valid = self.dut.resp_valid.value.to_unsigned()
+        if not valid:
+            return
+        rdata = self.dut.resp_rdata.value.to_unsigned()
+        for c in range(self.n):
+            if valid >> c & 1:
+                op = self.inflight[c]
+                assert op, f"core {c}: response without a request"
+                self.results[c].append(None if op.we else rdata >> (32 * c) & WORD)
+                self.inflight[c] = None
+                self.checked += 1
