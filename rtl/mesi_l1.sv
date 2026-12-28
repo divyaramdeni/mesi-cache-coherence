@@ -73,7 +73,8 @@ module mesi_l1 import mesi_pkg::*; #(
   assign req_ready = (fsm == IDLE);
 
   // Mix the store's new bytes into the line
-  wire [LINE_W-1:0] base = cur_data;
+  wire miss_done = (fsm == MISS) && bus_done && (bus_cmd != BUS_WB);
+  wire [LINE_W-1:0] base = (miss_done && bus_cmd != BUS_UPGR) ? bus_rdata : cur_data;
   logic [LINE_W-1:0] merged;
   always_comb begin
     merged = base;
@@ -83,7 +84,7 @@ module mesi_l1 import mesi_pkg::*; #(
   end
 
   // Answer the core
-  assign resp_valid = hit_now;
+  assign resp_valid = hit_now || miss_done;
   assign resp_rdata = base[32*addr_q[3:2] +: 32];
 
   // What to ask the bus for
@@ -129,7 +130,15 @@ module mesi_l1 import mesi_pkg::*; #(
           end else fsm <= MISS;
         end
 
-        MISS: if (bus_done) fsm <= IDLE;
+        MISS: if (bus_done) begin
+          if (bus_cmd == BUS_WB) line_state[idx] <= ST_I;
+          else begin
+            line_tag[idx]   <= tag;
+            line_data[idx]  <= merged;
+            line_state[idx] <= we_q ? ST_M : (bus_shared ? ST_S : ST_E);
+            fsm <= IDLE;
+          end
+        end
 
         default: fsm <= IDLE;
       endcase
