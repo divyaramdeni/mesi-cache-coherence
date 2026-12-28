@@ -85,6 +85,18 @@ module mesi_l1 import mesi_pkg::*; #(
   // Answer the core
   assign resp_valid = hit_now;
   assign resp_rdata = base[32*addr_q[3:2] +: 32];
+
+  // What to ask the bus for
+  always_comb begin
+    if (present)                bus_cmd = BUS_UPGR;
+    else if (cur_state == ST_M) bus_cmd = BUS_WB;
+    else if (we_q)              bus_cmd = BUS_RDX;
+    else                        bus_cmd = BUS_RD;
+  end
+
+  assign bus_req   = (fsm == MISS);
+  assign bus_addr  = (bus_cmd == BUS_WB) ? {cur_tag, idx, 4'b0} : {tag, idx, 4'b0};
+  assign bus_wdata = cur_data;
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       fsm     <= IDLE;
