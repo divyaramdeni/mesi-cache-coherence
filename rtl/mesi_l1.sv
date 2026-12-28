@@ -98,6 +98,23 @@ module mesi_l1 import mesi_pkg::*; #(
   assign bus_req   = (fsm == MISS);
   assign bus_addr  = (bus_cmd == BUS_WB) ? {cur_tag, idx, 4'b0} : {tag, idx, 4'b0};
   assign bus_wdata = cur_data;
+
+  // Answer a snoop from another core
+  wire [IDX_W-1:0] sidx = snp_addr[4 +: IDX_W];
+  wire [1:0]       sst  = line_state[sidx];
+  assign snp_hit   = snp_valid && (sst != ST_I) && (line_tag[sidx] == snp_addr[31 -: TAG_W]);
+  assign snp_dirty = snp_hit && (sst == ST_M);
+  assign snp_data  = line_data[sidx];
+
+  // Show every line's state and tag to the testbench
+  genvar g;
+  generate
+    for (g = 0; g < SETS; g = g + 1) begin : g_dbg
+      assign dbg_state[2*g +: 2]       = line_state[g];
+      assign dbg_tag[TAG_W*g +: TAG_W] = line_tag[g];
+    end
+  endgenerate
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       fsm     <= IDLE;
@@ -111,6 +128,13 @@ module mesi_l1 import mesi_pkg::*; #(
         line_data[s]  <= '0;
       end
     end else begin
+
+      // Another core wants our line: give up some rights
+      if (snp_hit) begin
+        if (snp_cmd == BUS_RD) line_state[sidx] <= ST_S;
+        else                   line_state[sidx] <= ST_I;
+      end
+
       case (fsm)
         IDLE: if (req_valid) begin
           we_q    <= req_we;
