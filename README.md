@@ -11,62 +11,80 @@ Memory is slow, so each core keeps copies of data in its own fast cache. If core
 | **S** Shared | Maybe not | Yes | Other caches may have it too |
 | **I** Invalid | - | - | No usable copy |
 
-Stage 1: Tools
-Tool	Its job
-Icarus Verilog	Runs our hardware code on the computer, without a real chip
-cocotb	Lets Python send inputs to the hardware and read its outputs
-git	Saves a snapshot after each stage
-Stage 2: The names (mesi_pkg.sv)
+## About this project
+
+This started as a team project. I rebuilt it step by step in this repository,
+using the team's code as a reference.
+
+## How it was built, stage by stage
+
+### Stage 1: Tools
+
+| Tool | Its job |
+|---|---|
+| Icarus Verilog | Runs our hardware code on the computer, without a real chip |
+| cocotb | Lets Python send inputs to the hardware and read its outputs |
+| git | Saves a snapshot after each stage |
+
+### Stage 2: The names (mesi_pkg.sv)
 
 Hardware only understands numbers, so this file gives them names.
 
-State	No.	Meaning
-I	0	I don't have a usable copy
-S	1	I have it, and others may too
-E	2	Only I have it, and it matches memory
-M	3	Only I have it, and I changed it
-Command	No.	Meaning
-RD	0	I want to read this line
-RDX	1	I want to write it, but I don't have it
-UPGR	2	I have it in S and want to write, so drop your copies
-WB	3	Save my modified line to memory
-Stage 3: The cache (mesi_l1.sv)
+| State | No. | Meaning |
+|---|---|---|
+| I | 0 | I don't have a usable copy |
+| S | 1 | I have it, and others may too |
+| E | 2 | Only I have it, and it matches memory |
+| M | 3 | Only I have it, and I changed it |
+
+| Command | No. | Meaning |
+|---|---|---|
+| RD | 0 | I want to read this line |
+| RDX | 1 | I want to write it, but I don't have it |
+| UPGR | 2 | I have it in S and want to write, so drop your copies |
+| WB | 3 | Save my modified line to memory |
+
+### Stage 3: The cache (mesi_l1.sv)
 
 Think of the cache as 8 lockers. Each one holds a 16-byte line, a label (tag) and a state.
 
 Finding data. The address says where to look:
 
-Address	Tag (label)	Set (locker)	Word
-100	2	0	0
-104	2	0	1
-180	3	0	0
+| Address | Tag (label) | Set (locker) | Word |
+|---|---|---|---|
+| 100 | 2 | 0 | 0 |
+| 104 | 2 | 0 | 1 |
+| 180 | 3 | 0 | 0 |
 
 100 and 180 need the same locker, so only one of them can stay.
 
 Handling a request. The cache moves through three steps:
 
-IDLE: wait for the core to ask for something.
-LOOKUP: open the locker, then check the label and state.
-MISS: if it can't finish alone, ask the bus and wait.
+1. IDLE: wait for the core to ask for something.
+2. LOOKUP: open the locker, then check the label and state.
+3. MISS: if it can't finish alone, ask the bus and wait.
 
 What it decides:
 
-Request	Our line	Result
-Load	S, E or M	Hit: answer immediately
-Store	E or M	Hit: write it, and the state becomes M
-Store	S	Ask for UPGR
-Load	Not here	Ask for RD
-Store	Not here	Ask for RDX
-Either	Locker holds a different M line	WB first, then RD or RDX
+| Request | Our line | Result |
+|---|---|---|
+| Load | S, E or M | Hit: answer immediately |
+| Store | E or M | Hit: write it, and the state becomes M |
+| Store | S | Ask for UPGR |
+| Load | Not here | Ask for RD |
+| Store | Not here | Ask for RDX |
+| Either | Locker holds a different M line | WB first, then RD or RDX |
 
 When the bus replies, the new line is saved as M for a store. For a load, it's S if another cache has it, or E if nobody does.
 
 Snooping. The cache also listens to the other cores:
 
-Another core wants to	Our line becomes
-Read it	S
-Write it	I
-Stage 4: The bus (mesi_bus.sv)
+| Another core wants to | Our line becomes |
+|---|---|
+| Read it | S |
+| Write it | I |
+
+### Stage 4: The bus (mesi_bus.sv)
 
 The bus is one shared road, so only one request can travel at a time.
 
@@ -74,78 +92,86 @@ Whose turn? It uses round robin: core 0, 1, 2, 3, then 0 again. Cores that aren'
 
 What happens to a request:
 
-Pick a core and remember its request.
-Ask the other caches, "do you have this line?"
-If one does, it sends the data. If none do, read memory.
-If a modified line is now being shared, save it to memory too.
-Tell the core "done".
+1. Pick a core and remember its request.
+2. Ask the other caches, "do you have this line?"
+3. If one does, it sends the data. If none do, read memory.
+4. If a modified line is now being shared, save it to memory too.
+5. Tell the core "done".
 
 UPGR skips steps 3 and 4 because the core already has the data. WB goes straight to memory.
 
-Stage 5: Connecting it (mesi_top.sv)
+### Stage 5: Connecting it (mesi_top.sv)
 
 This file is only wiring. It makes one cache per core and joins them to the bus. Here's the whole design working:
 
-Action	Core 0	Core 1	What happened
-Core 0 loads X	E	I	RD: nobody has it, so it comes from memory
-Core 0 stores 11	M	I	Hit in E, so the bus isn't needed
-Core 1 loads X	S	S	RD: core 0 sends 11, and memory is updated
-Core 1 stores 22	I	M	UPGR: core 0 drops its old copy
-Core 0 loads X	S	S	RD: core 1 sends 22
+| Action | Core 0 | Core 1 | What happened |
+|---|---|---|---|
+| Core 0 loads X | E | I | RD: nobody has it, so it comes from memory |
+| Core 0 stores 11 | M | I | Hit in E, so the bus isn't needed |
+| Core 1 loads X | S | S | RD: core 0 sends 11, and memory is updated |
+| Core 1 stores 22 | I | M | UPGR: core 0 drops its old copy |
+| Core 0 loads X | S | S | RD: core 1 sends 22 |
 
 The design is finished here. The remaining stages prove that it's correct.
 
-Stage 6: Memory and rule checkers (tb_top.sv)
-Part	Its job
-Memory model	Pretends to be main memory, 6 cycles per access
-SWMR checker	If one cache has a line in M or E, no other cache may have it
-Upgrade checker	An UPGR may only finish if that core still has the line in S
+### Stage 6: Memory and rule checkers (tb_top.sv)
+
+| Part | Its job |
+|---|---|
+| Memory model | Pretends to be main memory, 6 cycles per access |
+| SWMR checker | If one cache has a line in M or E, no other cache may have it |
+| Upgrade checker | An UPGR may only finish if that core still has the line in S |
 
 SWMR means Single Writer, Multiple Readers. It's the most important rule in the project.
 
-Stage 7: The Python environment (env.py)
+### Stage 7: The Python environment (env.py)
 
 Driver: acts like the cores. It sends loads and stores, then waits for answers.
 
 Scoreboard: keeps its own simple, correct memory:
 
-Core 0 stores 11, so the scoreboard writes down 11.
-Core 1 loads and gets 11. It matches, so that's fine.
-If core 1 had got 5, the test would fail and show both values.
+1. Core 0 stores 11, so the scoreboard writes down 11.
+2. Core 1 loads and gets 11. It matches, so that's fine.
+3. If core 1 had got 5, the test would fail and show both values.
 
 Coverage: a checklist of 20 situations. Our first 2,000 accesses passed but reached only 15 of them, and no write-back was ever tested. We added more traffic and reached 20.
 
-Stage 8: The tests (test_mesi.py)
-Directed test (exact steps)	What it checks
-State transitions	Correct states after every step
-Exclusive snoops	E becomes S or I correctly
-Write-back	Changed data isn't lost
-Upgrade race	Two stores at the same time both survive
-Random test	What it stresses
-High contention	Everyone uses the same 2 lines
-False sharing	Different words in the same line
-Evictions	Lines keep replacing each other
-Wide	Many addresses, with pauses
+### Stage 8: The tests (test_mesi.py)
+
+| Directed test (exact steps) | What it checks |
+|---|---|
+| State transitions | Correct states after every step |
+| Exclusive snoops | E becomes S or I correctly |
+| Write-back | Changed data isn't lost |
+| Upgrade race | Two stores at the same time both survive |
+
+| Random test | What it stresses |
+|---|---|
+| High contention | Everyone uses the same 2 lines |
+| False sharing | Different words in the same line |
+| Evictions | Lines keep replacing each other |
+| Wide | Many addresses, with pauses |
 
 The upgrade race, step by step: both cores have S and ask for UPGR. Core 0 wins, so core 1's copy becomes I while it waits. Core 1's request then changes to RDX, so it gets the new data before writing.
 
-Stage 9: Regression (run.py)
+### Stage 9: Regression (run.py)
 
 One command runs all the tests with 5 different random seeds, on 2 cores and on 4 cores. Result: 10/10 runs passed, with 197,964 accesses checked.
 
-Stage 10: Planting bugs
+### Stage 10: Planting bugs
 
 We broke the design on purpose to see if the tests would notice:
 
-Bug	What we broke	How it was first caught
-1	Owner keeps M or E after another core reads	SWMR checker
-2	Upgrade doesn't remove other copies	SWMR checker
-3	Memory isn't updated when M becomes S	Scoreboard
-4	Cache takes E when others have the line	SWMR checker
-5	Upgrade race protection removed	Upgrade checker
-6	Hit doesn't wait for a snoop	SWMR checker
-7	Modified line thrown away	State change check
-8	Old memory data used	Scoreboard
+| Bug | What we broke | How it was first caught |
+|---|---|---|
+| 1 | Owner keeps M or E after another core reads | SWMR checker |
+| 2 | Upgrade doesn't remove other copies | SWMR checker |
+| 3 | Memory isn't updated when M becomes S | Scoreboard |
+| 4 | Cache takes E when others have the line | SWMR checker |
+| 5 | Upgrade race protection removed | Upgrade checker |
+| 6 | Hit doesn't wait for a snoop | SWMR checker |
+| 7 | Modified line thrown away | State change check |
+| 8 | Old memory data used | Scoreboard |
 
 Result: 8/8 caught.
 
@@ -165,7 +191,7 @@ Result: 8/8 caught.
 - 4 directed and 4 constrained-random tests
 - 20 functional coverage bins
 - Fault injection with 8 planted bugs
-- One-command regression on 2 and 4 core
+- One-command regression on 2 and 4 cores
 
 ## System architecture
 
