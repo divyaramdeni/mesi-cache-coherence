@@ -9,6 +9,17 @@ SETS = 8
 TAG_W = 25
 STATES = "ISEM"
 WORD = 0xFFFFFFFF
+BUS = ("RD", "RDX", "UPGR", "WB")
+
+COVER_BINS = (
+    [f"fill.I>{s}" for s in "SEM"]
+    + ["local.E>M", "local.S>M"]
+    + [f"snoop.{t}" for t in ("M>S", "E>S", "M>I", "E>I", "S>I")]
+    + [f"evict.{s}" for s in "SE"]
+    + [f"bus.{b}" for b in BUS]
+    + ["bus.cache_to_cache"]
+    + ["race.upgrade_became_rdx", "race.writeback_cancelled", "race.all_cores_waiting"]
+)
 
 
 @dataclass
@@ -93,6 +104,7 @@ class Env:
         await Timer(4, unit="ns")
         self._check_invariants()
         self._check_commits()
+        self._sample_coverage()
         ready = self.dut.req_ready.value.to_unsigned()
         for c in range(self.n):
             if self.offered[c] and ready >> c & 1:
@@ -132,3 +144,68 @@ class Env:
             self.max_latency = max(self.max_latency, self.cycle - self.started[c])
             self.inflight[c] = None
             self.checked += 1
+
+    # ------------------------------------------------------------- coverage
+    def lines(self):
+        """[core][set] -> (state letter, tag)"""
+        st = self.dut.dbg_state.value.to_unsigned()
+        tg = self.dut.dbg_tag.value.to_unsigned()
+        return [[(STATES[st >> 2 * (SETS * c + s) & 3],
+                  tg >> TAG_W * (SETS * c + s) & ((1 << TAG_W) - 1))
+                 for s in range(SETS)] for c in range(self.n)]
+
+    def state(self, core, addr):
+        state, tag = self.lines()[core][addr >> 4 & (SETS - 1)]
+        return state if tag == addr >> 7 else "I"
+
+    def _sample_coverage(self):
+        d, cov = self.dut, self.cov
+        req = d.dbg_bus_req.value.to_unsigned()
+        cmds = d.dbg_bus_cmd.value.to_unsigned()
+        done = d.dbg_bus_done.value.to_unsigned()
+        if d.dbg_snp_hit.value.to_unsigned():
+            cov["bus.cache_to_cache"] += 1
+        if req == (1 << self.n) - 1:
+            cov["race.all_cores_waiting"] += 1
+        for c in range(self.n):
+            cmd = BUS[cmds >> 2 * c & 3] if req >> c & 1 else None
+            if done >> c & 1:
+                cov[f"bus.{cmd}"] += 1
+                cmd = None                         # next command is a new request
+            elif self.prev_cmd[c] == "UPGR" and cmd == "RDX":
+                cov["race.upgrade_became_rdx"] += 1
+            elif self.prev_cmd[c] == "WB" and cmd in ("RD", "RDX"):
+                cov["race.writeback_cancelled"] += 1
+            self.prev_cmd[c] = cmd
+
+        raw = (int(d.dbg_state.value), int(d.dbg_tag.value))
+        if self.prev_lines and raw != self.prev_lines[0]:
+            new = self.lines()
+            for c in range(self.n):
+                for s in range(SETS):
+                    self._transition(self.prev_lines[1][c][s], new[c][s])
+            self.prev_lines = (raw, new)
+        elif not self.prev_lines:
+            self.prev_lines = (raw, self.lines())
+
+    def _transition(self, old, new):
+        (o, otag), (n, ntag) = old, new
+        if old == new:
+            return
+        if o != "I" and otag != ntag:              # replaced by another line
+            # A Modified line must be written back (M>I) before it is replaced
+            assert o != "M", "dirty line replaced without a write-back"
+            self.cov[f"evict.{o}"] += 1
+            o = "I"
+        if o == n:
+            return
+        name = f"{o}>{n}"
+        if o == "I":
+            self.cov[f"fill.{name}"] += 1
+        elif name in ("E>M", "S>M"):
+            self.cov[f"local.{name}"] += 1
+        elif name in ("M>S", "E>S", "M>I", "E>I", "S>I"):
+            # M>I is a snoop or the first half of a write-back
+            self.cov[f"snoop.{name}"] += 1
+        else:
+            raise AssertionError(f"illegal MESI transition {name}")
