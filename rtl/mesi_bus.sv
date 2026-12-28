@@ -100,10 +100,17 @@ module mesi_bus import mesi_pkg::*; #(
       B_SNOOP: begin
         shared_q <= |snp_hit;
         if (cmd_q == BUS_UPGR) st <= B_DONE;
+`ifndef BUG_8
         else if (|snp_hit) begin
           data_q <= sel_snp;     // cache-to-cache transfer
+`ifdef BUG_3
+          st     <= B_DONE;
+`else
           st     <= (|snp_dirty && cmd_q == BUS_RD) ? B_MEMWR : B_DONE;
-        end else st <= B_MEMRD;
+`endif
+        end
+`endif
+        else st <= B_MEMRD;
       end
 
       B_MEMRD: if (mem_done) begin

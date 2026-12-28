@@ -92,9 +92,19 @@ module mesi_l1 import mesi_pkg::*; #(
   assign resp_rdata = base[32*addr_q[3:2] +: 32];
 
   // What to ask the bus for
+`ifdef BUG_5
+  logic frozen;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n)             frozen <= 1'b0;
+    else if (fsm == LOOKUP) frozen <= present;
+`else
+  wire frozen = 1'b0;
+`endif
   always_comb begin
-    if (present)                bus_cmd = BUS_UPGR;
+    if (present || frozen)      bus_cmd = BUS_UPGR;
+`ifndef BUG_7
     else if (cur_state == ST_M) bus_cmd = BUS_WB;
+`endif
     else if (we_q)              bus_cmd = BUS_RDX;
     else                        bus_cmd = BUS_RD;
   end
