@@ -91,6 +91,7 @@ class Env:
         await FallingEdge(self.dut.clk)
         self._drive()
         await Timer(4, unit="ns")
+        self._check_invariants()
         self._check_commits()
         ready = self.dut.req_ready.value.to_unsigned()
         for c in range(self.n):
@@ -102,16 +103,32 @@ class Env:
                 assert self.cycle - self.started[c] < 500, f"core {c}: deadlock or starvation"
         self.cycle += 1
 
-    # ---------------------------------------------------------- answers
+    # ---------------------------------------------------------- checks
+    def _check_invariants(self):
+        assert not int(self.dut.swmr_violation.value), "SWMR invariant broken"
+        assert not int(self.dut.upgr_violation.value), "upgrade without a Shared copy"
+
     def _check_commits(self):
         valid = self.dut.resp_valid.value.to_unsigned()
         if not valid:
             return
         rdata = self.dut.resp_rdata.value.to_unsigned()
-        for c in range(self.n):
-            if valid >> c & 1:
-                op = self.inflight[c]
-                assert op, f"core {c}: response without a request"
-                self.results[c].append(None if op.we else rdata >> (32 * c) & WORD)
-                self.inflight[c] = None
-                self.checked += 1
+        done = [c for c in range(self.n) if valid >> c & 1]
+        for c in done:
+            assert self.inflight[c], f"core {c}: response without a request"
+        # Loads see the values from before this cycle's stores
+        for c in sorted(done, key=lambda c: self.inflight[c].we):
+            op = self.inflight[c]
+            old = self.golden.get(op.addr, 0)
+            if op.we:
+                mask = sum(0xFF << 8 * b for b in range(4) if op.wstrb >> b & 1)
+                self.golden[op.addr] = (old & ~mask & WORD) | (op.wdata & mask)
+                self.results[c].append(None)
+            else:
+                got = rdata >> (32 * c) & WORD
+                assert got == old, (f"cycle {self.cycle} core {c} load {op.addr:#x}: "
+                                    f"got {got:#010x}, expected {old:#010x}")
+                self.results[c].append(got)
+            self.max_latency = max(self.max_latency, self.cycle - self.started[c])
+            self.inflight[c] = None
+            self.checked += 1
