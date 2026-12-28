@@ -67,7 +67,11 @@ module mesi_l1 import mesi_pkg::*; #(
   wire complete = present && (!we_q || cur_state != ST_S);
 
   // Wait one cycle if another core is checking our lines
+`ifdef BUG_6
+  wire stall   = 1'b0;
+`else
   wire stall   = snp_valid;
+`endif
   wire hit_now = (fsm == LOOKUP) && complete && !stall;
 
   assign req_ready = (fsm == IDLE);
@@ -131,8 +135,16 @@ module mesi_l1 import mesi_pkg::*; #(
 
       // Another core wants our line: give up some rights
       if (snp_hit) begin
-        if (snp_cmd == BUS_RD) line_state[sidx] <= ST_S;
-        else                   line_state[sidx] <= ST_I;
+        if (snp_cmd == BUS_RD) begin
+`ifndef BUG_1
+          line_state[sidx] <= ST_S;
+`endif
+        end else begin
+`ifdef BUG_2
+          if (snp_cmd != BUS_UPGR)
+`endif
+            line_state[sidx] <= ST_I;
+        end
       end
 
       case (fsm)
@@ -159,7 +171,11 @@ module mesi_l1 import mesi_pkg::*; #(
           else begin
             line_tag[idx]   <= tag;
             line_data[idx]  <= merged;
+`ifdef BUG_4
+            line_state[idx] <= we_q ? ST_M : ST_E;
+`else
             line_state[idx] <= we_q ? ST_M : (bus_shared ? ST_S : ST_E);
+`endif
             fsm <= IDLE;
           end
         end
